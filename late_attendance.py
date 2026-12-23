@@ -1,3 +1,4 @@
+
 import streamlit as st
 import pandas as pd
 from datetime import time
@@ -141,6 +142,7 @@ div[data-testid="stDataFrame"] {
 </style>
 """, unsafe_allow_html=True)
 
+
 # ── Header ────────────────────────────────────────────────────────────────────
 st.markdown("""
 <div class="header-box">
@@ -149,146 +151,237 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+
 # ── Fine slab reference ───────────────────────────────────────────────────────
 with st.expander("📋 Fine Slab Reference", expanded=False):
     st.markdown("""
-<div class="slab-table">
-    <div class="slab-row"><span>Day 1–3 &nbsp;(₹0 each)</span><span class="amt">Cumulative: ₹0</span></div>
-    <div class="slab-row"><span>Day 4–6 &nbsp;(₹50 each)</span><span class="amt">Cumulative: ₹150</span></div>
-    <div class="slab-row"><span>Day 7–9 &nbsp;(₹100 each)</span><span class="amt">Cumulative: ₹450</span></div>
-    <div class="slab-row"><span>Day 10–12 (₹150 each)</span><span class="amt">Cumulative: ₹900</span></div>
-    <div class="slab-row"><span>Day 13–15 (₹200 each)</span><span class="amt">Cumulative: ₹1,500</span></div>
-    <div class="slab-row"><span>Every +3 days after</span><span class="amt">+₹50 per day in that slab</span></div>
-</div>
-<br><small style="color:#555;font-family:'DM Mono',monospace;">
-Late = Punch 1 strictly between 09:30 and 09:59 (inclusive of 09:30, exclusive of 10:00)
-</small>
-""", unsafe_allow_html=True)
+    <div class="slab-table">
+        <div class="slab-row"><span>Day 1–3 &nbsp;(₹0 each)</span><span class="amt">Cumulative: ₹0</span></div>
+        <div class="slab-row"><span>Day 4–6 &nbsp;(₹50 each)</span><span class="amt">Cumulative: ₹150</span></div>
+        <div class="slab-row"><span>Day 7–9 &nbsp;(₹100 each)</span><span class="amt">Cumulative: ₹450</span></div>
+        <div class="slab-row"><span>Day 10–12 (₹150 each)</span><span class="amt">Cumulative: ₹900</span></div>
+        <div class="slab-row"><span>Day 13–15 (₹200 each)</span><span class="amt">Cumulative: ₹1,500</span></div>
+        <div class="slab-row"><span>Every +3 days after</span><span class="amt">+₹50 per day in that slab</span></div>
+    </div>
+    <br>
+    <small style="color:#555;font-family:'DM Mono',monospace;">
+    Late = Punch 1 strictly between 09:30 and 09:59
+    (inclusive of 09:30, exclusive of 10:00)
+    <br>
+    Saturdays are completely excluded from late-day counts and fines.
+    </small>
+    """, unsafe_allow_html=True)
+
 
 # ── Fine calculation helper ───────────────────────────────────────────────────
 def calculate_fine(late_count: int) -> int:
     """
     Cumulative fine across all late days:
-    - Day 1–3  : ₹0 each   (grace period)
+    - Day 1–3  : ₹0 each
     - Day 4–6  : ₹50 each
     - Day 7–9  : ₹100 each
     - Day 10–12: ₹150 each
     - ... +₹50 per slab of 3
     """
     total = 0
+
     for day in range(1, late_count + 1):
         if day <= 3:
             total += 0
         else:
-            # Which slab after grace? slab 1 = days 4-6, slab 2 = days 7-9, ...
             slab = (day - 4) // 3 + 1
             total += slab * 50
+
     return total
 
-# ── Parse & process CSV ───────────────────────────────────────────────────────
+
+# ── Parse & process CSV / Excel ───────────────────────────────────────────────
 def parse_and_process(file) -> pd.DataFrame:
-    # Read raw CSV, skip blank lines, drop trailing empty column
-    df = pd.read_csv(file, dtype=str)
+
+    # Read uploaded file
+    if file.name.lower().endswith(".xlsx"):
+        df = pd.read_excel(file, dtype=str)
+    else:
+        df = pd.read_csv(file, dtype=str)
+
     df.columns = [c.strip() for c in df.columns]
+
+    # Remove blank employee records
     df = df.dropna(subset=["EmpID"])
     df = df[df["EmpID"].str.strip() != ""]
 
     # Strip whitespace from all cells
-    df = df.apply(lambda col: col.str.strip() if col.dtype == object else col)
+    df = df.apply(
+        lambda col: col.str.strip() if col.dtype == object else col
+    )
 
-    # Rename punch columns safely
+    # Check required columns
+    required_columns = ["EmpID", "EmpName", "Date", "1 Punch"]
+
+    for column in required_columns:
+        if column not in df.columns:
+            raise ValueError(
+                f"Required column '{column}' not found. "
+                f"Available columns: {list(df.columns)}"
+            )
+
     punch_col = "1 Punch"
-    if punch_col not in df.columns:
-        raise ValueError(f"Column '{punch_col}' not found. Columns: {list(df.columns)}")
 
     LATE_START = time(9, 30)
-    LATE_END   = time(10, 0)
+    LATE_END = time(10, 0)
 
     results = []
 
     for (emp_id, emp_name), group in df.groupby(["EmpID", "EmpName"]):
+
         late_days = []
+
         for _, row in group.iterrows():
+
+            # ── NEW RULE: IGNORE ALL SATURDAYS ─────────────────────────
+            date_raw = str(row.get("Date", "")).strip()
+
+            date_value = pd.to_datetime(
+                date_raw,
+                dayfirst=True,
+                errors="coerce"
+            )
+
+            # Skip records with invalid dates rather than accidentally
+            # counting a Saturday whose weekday cannot be determined.
+            if pd.isna(date_value):
+                continue
+
+            # Monday = 0, Tuesday = 1, ... Saturday = 5
+            if date_value.dayofweek == 5:
+                continue
+
+            # ── Existing punch-time logic ──────────────────────────────
             punch1_raw = str(row.get(punch_col, "")).strip()
+
             if not punch1_raw or punch1_raw in ("", "nan"):
                 continue
+
             try:
                 # Parse HH:MM:SS or HH:MM
                 parts = punch1_raw.replace(" ", "").split(":")
                 h, m = int(parts[0]), int(parts[1])
                 punch_time = time(h, m)
+
             except Exception:
                 continue
 
+            # Check if employee arrived late
             if LATE_START <= punch_time < LATE_END:
+
                 late_days.append({
                     "date": row.get("Date", ""),
                     "punch1": punch1_raw
                 })
 
+        # ── Calculate employee fine ───────────────────────────────────
         if late_days:
+
             late_count = len(late_days)
             fine = calculate_fine(late_count)
+
             results.append({
                 "Emp ID": emp_id,
                 "Employee Name": emp_name,
                 "Late Days": late_count,
                 "Fine (₹)": fine,
-                "Late Dates": ", ".join(d["date"] for d in late_days),
-                "Punch Times": ", ".join(d["punch1"] for d in late_days),
+                "Late Dates": ", ".join(
+                    d["date"] for d in late_days
+                ),
+                "Punch Times": ", ".join(
+                    d["punch1"] for d in late_days
+                ),
             })
 
     if not results:
         return pd.DataFrame()
 
-    out = pd.DataFrame(results).sort_values("Late Days", ascending=False).reset_index(drop=True)
+    out = (
+        pd.DataFrame(results)
+        .sort_values("Late Days", ascending=False)
+        .reset_index(drop=True)
+    )
+
     return out
 
+
 # ── File upload ───────────────────────────────────────────────────────────────
-st.markdown('<div class="section-label">Upload Report</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="section-label">Upload Report</div>',
+    unsafe_allow_html=True
+)
+
 uploaded = st.file_uploader(
     "Drop your Daily Details Report here",
     type=["csv", "xlsx"],
     label_visibility="collapsed"
 )
 
+
 if uploaded:
+
     try:
+
         result_df = parse_and_process(uploaded)
 
         if result_df.empty:
-            st.warning("No late arrivals found between 09:30 and 09:59 in the uploaded file.")
+
+            st.warning(
+                "No late arrivals found between 09:30 and 09:59 "
+                "in the uploaded file (excluding Saturdays)."
+            )
+
         else:
-            # ── Summary metrics ───────────────────────────────────────────
-            total_employees   = len(result_df)
-            fined_employees   = len(result_df[result_df["Fine (₹)"] > 0])
-            total_fine        = result_df["Fine (₹)"].sum()
-            most_late         = result_df["Late Days"].max()
+
+            # ── Summary metrics ───────────────────────────────────────
+            total_employees = len(result_df)
+
+            fined_employees = len(
+                result_df[result_df["Fine (₹)"] > 0]
+            )
+
+            total_fine = result_df["Fine (₹)"].sum()
+
+            most_late = result_df["Late Days"].max()
 
             c1, c2, c3, c4 = st.columns(4)
+
             for col, val, label in [
                 (c1, total_employees, "Employees Late"),
                 (c2, fined_employees, "With a Fine"),
                 (c3, f"₹{total_fine}", "Total Fines"),
                 (c4, most_late, "Max Late Days"),
             ]:
+
                 col.markdown(f"""
                 <div class="metric-card">
                     <div class="value">{val}</div>
                     <div class="label">{label}</div>
-                </div>""", unsafe_allow_html=True)
+                </div>
+                """, unsafe_allow_html=True)
 
             st.markdown("<br>", unsafe_allow_html=True)
 
-            # ── Display table ─────────────────────────────────────────────
-            st.markdown('<div class="section-label">Results</div>', unsafe_allow_html=True)
+            # ── Display table ─────────────────────────────────────────
+            st.markdown(
+                '<div class="section-label">Results</div>',
+                unsafe_allow_html=True
+            )
 
             # Style the Fine column
             def style_fine(val):
+
                 if val == 0:
                     return "color: #4caf50; font-weight: 600;"
+
                 elif val <= 100:
                     return "color: #ffc107; font-weight: 600;"
+
                 else:
                     return "color: #f44336; font-weight: 600;"
 
@@ -297,14 +390,27 @@ if uploaded:
                 .style
                 .map(style_fine, subset=["Fine (₹)"])
                 .format({"Fine (₹)": "₹{:,.0f}"})
-                .set_properties(**{"font-family": "DM Mono, monospace", "font-size": "13px"})
+                .set_properties(
+                    **{
+                        "font-family": "DM Mono, monospace",
+                        "font-size": "13px"
+                    }
+                )
             )
 
-            st.dataframe(styled, use_container_width=True, hide_index=True)
+            st.dataframe(
+                styled,
+                use_container_width=True,
+                hide_index=True
+            )
 
-            # ── Download button ───────────────────────────────────────────
+            # ── Download button ───────────────────────────────────────
             st.markdown("<br>", unsafe_allow_html=True)
-            csv_out = result_df.to_csv(index=False).encode("utf-8")
+
+            csv_out = result_df.to_csv(
+                index=False
+            ).encode("utf-8")
+
             st.download_button(
                 label="⬇ Download Report as CSV",
                 data=csv_out,
@@ -313,12 +419,20 @@ if uploaded:
             )
 
     except Exception as e:
+
         st.error(f"Error processing file: {e}")
         st.exception(e)
 
 else:
+
     st.markdown("""
-    <div style="text-align:center; padding: 3rem; color: #444; font-family: 'DM Mono', monospace; font-size:0.9rem;">
-        ↑ Upload a CSV file to get started
+    <div style="
+        text-align:center;
+        padding: 3rem;
+        color: #444;
+        font-family: 'DM Mono', monospace;
+        font-size:0.9rem;
+    ">
+        ↑ Upload a CSV or Excel file to get started
     </div>
     """, unsafe_allow_html=True)
